@@ -5,6 +5,7 @@ import os, io, subprocess, tempfile, requests
 import pandas as pd
 from flask import Flask, request, jsonify, send_file, render_template_string
 from gerar_cert_simples import gerar
+from matching import resolver_item
 
 app = Flask(__name__)
 app.config['MAX_CONTENT_LENGTH'] = 32 * 1024 * 1024
@@ -41,6 +42,7 @@ def carregar_dados_base():
             'nome':     str(row.get('Nome', '') or '').strip(),
             'cnpj':     cnpj,
             'telefone': str(row.get('Telefone', '') or '').strip(),
+            'email':    '' if pd.isna(row.get('E-mail')) else str(row.get('E-mail')).strip(),
         }
 
     # Produtos (aba Composição)
@@ -224,31 +226,28 @@ def parse_erp_df(df):
                 'mostrar_specs': True,
             }
 
-        # Código do produto (alternativo)
-        prod_cod = ''
+        # Código do produto: alternativo -> item -> família de bitola
+        alt_cod = item_cod = ''
         if COL_ALT in df.columns:
             v = str(row.get(COL_ALT,'') or '').strip().split('.')[0]
-            if v and v != 'nan': prod_cod = v
-        if not prod_cod:
-            v = str(row.get(COL_ITEM,'') or '').strip().split('.')[0]
-            if v and v != 'nan': prod_cod = v
-
-        # ── FILTRO: só inclui se estiver na aba Composição ──────────────────
-        if prod_cod not in cods_validos:
-            continue
+            if v and v != 'nan': alt_cod = v
+        v = str(row.get(COL_ITEM,'') or '').strip().split('.')[0]
+        if v and v != 'nan': item_cod = v
 
         prod_desc = str(row.get(COL_DESC,'') or '').strip()
+        res = resolver_item(item_cod, alt_cod, prod_desc, produtos, cods_validos)
+
+        # ── FILTRO: só inclui item com spec (base ou família) ───────────────
+        if not res:
+            continue
+
+        prod_cod = res['codigo']
         qtd       = row.get(COL_QTD,'')
         unid      = str(row.get(COL_UNID,'PC') or 'PC').strip()
 
-        fm, fpp, carga = '', '', ''
-        if prod_cod in produtos:
-            p = produtos[prod_cod]
-            fm    = p.get('composicao','')
-            fpp   = p.get('fpp','')
-            carga = p.get('kgf','')
-            if not prod_desc or prod_desc == 'nan':
-                prod_desc = p.get('desc','')
+        fm, fpp, carga = res['composicao'], res['fpp'], res['kgf']
+        if not prod_desc or prod_desc == 'nan':
+            prod_desc = res['desc_base']
 
         # Complementa fpp/carga via bitola_specs se vazio
         if fm:
@@ -270,6 +269,7 @@ def parse_erp_df(df):
             'fm':        fm,
             'fpp':       fpp,
             'carga':     carga,
+            'origem_spec': res['origem'],
         })
 
     # Aplica a regra de negócio de passivação/camada (GE/BICRO/GF/NAT/INOX)
@@ -863,6 +863,142 @@ def gerar_pdf_route():
     except Exception as e:
         import traceback; traceback.print_exc()
         return jsonify({'error': str(e)}), 500
+
+# ════════════════════════════════════════════════════════════════════════
+# LOTE PARA O N8N
+# POST /api/lote  (multipart: arquivo=<Gd_Edicao.xlsx>)
+#   clientes      códigos separados por vírgula, ou "todos"  (padrão: env CQ_CLIENTES ou 2620)
+#   data_inicio   AAAA-MM-DD, só NFs emitidas a partir dessa data (padrão: env CQ_DATA_INICIO)
+#   ja_enviadas   NFs já enviadas, separadas por vírgula (o n8n guarda esse registro)
+# Header X-API-Key obrigatório se a variável CQ_API_KEY estiver definida no Railway.
+# ════════════════════════════════════════════════════════════════════════
+import base64, re as _re
+
+CLIENTES_HEAT_NUMBER = {'JEA INDUSTRIA METALURGICA LTDA'}
+
+
+def _lista(v):
+    return [x for x in _re.split(r'[\s,;]+', str(v or '').strip()) if x]
+
+
+def montar_lote(df, clientes_filtro, data_inicio, ja_enviadas):
+    df.columns = [str(c).strip() for c in df.columns]
+    clientes, produtos, _, _, _, bitola_specs, cods_validos = get_dados_base()
+
+    df = df.copy()
+    df['_nf'] = df['Nº Nota Fiscal'].astype(str).str.strip().str.split('.').str[0]
+    df['_cli'] = pd.to_numeric(df['Cód. Cliente'], errors='coerce').fillna(0).astype(int).astype(str)
+    df['_data'] = pd.to_datetime(df['Data de Emissão'], errors='coerce', dayfirst=True)
+    df = df[df['_nf'].str.isdigit()]
+    if data_inicio is not None:
+        df = df[df['_data'] >= data_inicio]
+    if clientes_filtro is not None:
+        df = df[df['_cli'].isin(clientes_filtro)]
+
+    envios, pendentes, ja = {}, [], []
+    for nf, g in df.sort_values(['_data', '_nf']).groupby('_nf', sort=False):
+        if nf in ja_enviadas:
+            ja.append(nf); continue
+        r0 = g.iloc[0]
+        cli_cod = r0['_cli']
+        cli = clientes.get(cli_cod, {})
+        nome = str(r0.get('Nome do Cliente', '') or '').strip()
+        data_fmt = r0['_data'].strftime('%d/%m/%Y') if pd.notna(r0['_data']) else ''
+        motivos, itens = [], []
+        for _, row in g.iterrows():
+            item_cod = str(row.get('Item', '') or '').strip().split('.')[0]
+            alt_cod = str(row.get('Alternativo do Item', '') or '').strip().split('.')[0]
+            item_cod = '' if item_cod == 'nan' else item_cod
+            alt_cod = '' if alt_cod == 'nan' else alt_cod
+            desc = str(row.get('Descrição do Item', '') or '').strip()
+            res = resolver_item(item_cod, alt_cod, desc, produtos, cods_validos)
+            if not res:
+                motivos.append(f'Item {item_cod} sem especificação: {desc}')
+                continue
+            if 'GEOMET' in desc.upper().split():
+                motivos.append(f'Item {item_cod} GEOMET (passivação sem regra no sistema): {desc}')
+            fm, fpp, carga = res['composicao'], res['fpp'], res['kgf']
+            try:
+                spec = bitola_specs.get(float(fm))
+                if spec:
+                    if str(fpp) in ('', 'nan', '0'): fpp = spec['fpp']
+                    if str(carga) in ('', 'nan', '0'): carga = spec['kgf']
+            except Exception:
+                pass
+            unid = str(row.get('Unidade', 'PC') or 'PC').strip()
+            itens.append({'item': len(itens) + 1, 'codigo': res['codigo'],
+                          'qtd': row.get('Quantidade', ''),
+                          'unid': unid if unid != 'nan' else 'PC',
+                          'descricao': desc, 'fm': fm, 'fpp': fpp, 'carga': carga,
+                          'origem_spec': res['origem']})
+        if not cli.get('email'):
+            motivos.append('Cliente sem e-mail cadastrado')
+        if not cli.get('cnpj'):
+            motivos.append('Cliente sem CNPJ cadastrado')
+        if nome.upper() in CLIENTES_HEAT_NUMBER:
+            motivos.append('Cliente exige heat number')
+
+        base_info = {'nf': nf, 'data_emissao': data_fmt, 'cod_cliente': cli_cod,
+                     'nome_cliente': nome}
+        if motivos:
+            pendentes.append({**base_info, 'motivos': motivos}); continue
+
+        tem_galv, banhos = sugerir_banhos(itens)
+        dados = {'numero_nf': nf, 'data_emissao': data_fmt, 'cod_cliente': cli_cod,
+                 'nome_cliente': nome, 'cnpj_cliente': cli.get('cnpj', ''),
+                 'telefone_cliente': cli.get('telefone', ''), 'itens': itens,
+                 'ocultar_cliente': False, 'mostrar_specs': True,
+                 'tem_galvanizacao': tem_galv, 'banhos': banhos}
+        pdf = gerar(dados)
+        e = envios.setdefault(cli_cod, {'cod_cliente': cli_cod, 'nome_cliente': nome,
+                                        'email_cliente': cli.get('email', ''),
+                                        'nfs': [], 'anexos': []})
+        e['nfs'].append(nf)
+        e['anexos'].append({'nf': nf, 'data_emissao': data_fmt,
+                            'nome_arquivo': f'Certificado_Qualidade_NF_{nf}.pdf',
+                            'itens_spec_por_familia': sum(1 for i in itens if i['origem_spec'] == 'familia'),
+                            'pdf_base64': base64.b64encode(pdf).decode()})
+
+    lista_envios = list(envios.values())
+    return {
+        'data_inicio': data_inicio.strftime('%Y-%m-%d') if data_inicio is not None else None,
+        'clientes_filtro': clientes_filtro or 'todos',
+        'envios': lista_envios,
+        'pendentes': pendentes,
+        'resumo': {
+            'nfs_geradas': sum(len(e['nfs']) for e in lista_envios),
+            'nfs_pendentes': len(pendentes),
+            'nfs_ja_enviadas': len(ja),
+            'clientes_com_envio': len(lista_envios),
+        },
+    }
+
+
+@app.route('/api/lote', methods=['POST'])
+def api_lote():
+    chave = os.environ.get('CQ_API_KEY', '')
+    if chave and request.headers.get('X-API-Key', '') != chave:
+        return jsonify({'error': 'Não autorizado'}), 401
+    arq = request.files.get('arquivo') or next(iter(request.files.values()), None)
+    if not arq:
+        return jsonify({'error': 'Envie o Gd_Edicao no campo "arquivo".'}), 400
+    p = {**request.args.to_dict(), **request.form.to_dict()}
+    clientes_txt = p.get('clientes', os.environ.get('CQ_CLIENTES', '2620'))
+    clientes_filtro = None if clientes_txt.strip().lower() == 'todos' else _lista(clientes_txt)
+    data_txt = p.get('data_inicio', os.environ.get('CQ_DATA_INICIO', '2026-11-30'))
+    try:
+        data_inicio = pd.Timestamp(data_txt) if data_txt else None
+    except Exception:
+        return jsonify({'error': 'data_inicio inválida (use AAAA-MM-DD)'}), 400
+    ja_enviadas = set(_lista(p.get('ja_enviadas', '')))
+    try:
+        df = ler_excel_bytes(arq.read(), arq.filename or 'x.xlsx')
+        get_dados_base(forcar=True)
+        return jsonify(montar_lote(df, clientes_filtro, data_inicio, ja_enviadas))
+    except Exception as e:
+        import traceback; traceback.print_exc()
+        return jsonify({'error': f'Erro: {e}'}), 500
+
 
 if __name__ == '__main__':
     port = int(os.environ.get('PORT', 5050))
