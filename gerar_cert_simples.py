@@ -135,7 +135,7 @@ def gerar(dados):
             if mostrar_specs:
                 row+=[cell(fmt(it['fm'])),cell(fmt(it['fpp'])),cell(fmt(it['carga']))]
             rows.append(row)
-        rh=[8*mm]+[ROW_H]*len(subset)
+        rh=[8*mm]+[None]*len(subset)
         rbg=[('BACKGROUND',(0,i),(-1,i),C_CLA if i%2==0 else BRAN) for i in range(1,len(subset)+1)]
         tbl=Table(rows,colWidths=cw_it,rowHeights=rh,repeatRows=1)
         tbl.setStyle(TableStyle([('BACKGROUND',(0,0),(-1,0),PRETO),('TEXTCOLOR',(0,0),(-1,0),BRAN),('FONTNAME',(0,0),(-1,0),'Helvetica-Bold'),('FONTSIZE',(0,0),(-1,0),7.5),('BOX',(0,0),(-1,-1),0.5,C_BOR),('INNERGRID',(0,0),(-1,-1),0.3,C_BOR),('TOPPADDING',(0,0),(-1,-1),2),('BOTTOMPADDING',(0,0),(-1,-1),2),('LEFTPADDING',(0,0),(-1,-1),3),('RIGHTPADDING',(0,0),(-1,-1),3),('VALIGN',(0,0),(-1,-1),'MIDDLE'),*rbg]))
@@ -242,7 +242,7 @@ def gerar(dados):
         cam=b.get('camada','-') if tem_galv else '-'
         galv_txt='SIM' if tem_galv else 'NÃO'
         return [
-            Table([[Paragraph('<b>GALVANIZAÇÃO</b>' if primeiro else '',ps(fontSize=7,fontName='Helvetica-Bold',textColor=C_MED)),Paragraph('<b>PASSIVAÇÃO</b>',ps(fontSize=7,fontName='Helvetica-Bold',textColor=C_MED))],[val(galv_txt if primeiro else '',bold=True,color=galv_cor if primeiro else None),val(passy,bold=True)]],colWidths=[col_a*0.5,col_a*0.5]),
+            Table([[Paragraph('<b>GALVANIZAÇÃO</b>' if primeiro else '',ps(fontSize=7,fontName='Helvetica-Bold',textColor=C_MED)),Paragraph('<b>PASSIVAÇÃO</b>',ps(fontSize=7,fontName='Helvetica-Bold',textColor=C_MED))],[val(galv_txt if primeiro else '',bold=True,color=galv_cor if primeiro else None),val(passy,bold=True,size=7)]],colWidths=[col_a*0.5,col_a*0.5]),
             Table([[Paragraph('<b>FORNECEDOR</b>',ps(fontSize=7,fontName='Helvetica-Bold',textColor=C_MED))],[val(forn,size=7.5)],[Paragraph('<b>CNPJ</b>',ps(fontSize=7,fontName='Helvetica-Bold',textColor=C_MED))],[val(cnpj,size=7.5)]],colWidths=[col_b]),
             Table([[Paragraph('<b>CAMADA</b>',ps(fontSize=7,fontName='Helvetica-Bold',textColor=C_MED))],[val(cam,bold=True,align=TA_CENTER)]],colWidths=[col_c]),
         ]
