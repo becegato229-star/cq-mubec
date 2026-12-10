@@ -133,11 +133,35 @@ FORNECEDOR_GALV_PADRAO = 'JJ LESTE GALVANIZACAO LTDA'
 CNPJ_GALV_PADRAO = '26.412.069/0001-16'
 CAMADA_PADRAO = '8 MICRA'
 
+def _vazio(v):
+    return v is None or str(v).strip() in ('', 'nan', 'None', '0', '0.0')
+
+
+def completar_spec(fm, fpp, carga, bitola_specs):
+    """Completa só o passo/FPP pela tabela de bitolas (aba SUPORTE). A carga NÃO
+    é completada: a coluna disponível lá é o PESO, não a carga. Vazio vira "-"."""
+    if not _vazio(fm) and _vazio(fpp):
+        try:
+            spec = bitola_specs.get(float(fm))
+            if spec:
+                fpp = spec['fpp']
+        except Exception:
+            pass
+    return tuple('-' if _vazio(v) else v for v in (fm, fpp, carga))
+
+
+FORNECEDOR_GEOMET = 'MULT TEMPERA COAT TECNOLOGIA EM TRATAMENTO TERMICO E REVESTIMENTOS SUPERFICIAIS LTDA'
+CNPJ_GEOMET = '01.573.478/0001-73'
+PASSIVACAO_GEOMET = 'GEOMET 321/720 GRAU A'
+
+
 def detectar_passivacao(descricao):
     """Regra de negócio MUBEC: passivação pelo sufixo no nome do item.
     GE -> AZUL | BICRO -> AMARELO | GF -> GALVANIZAÇÃO À FOGO | NAT/INOX -> sem galvanização."""
     d = (descricao or '').upper()
     tokens = d.split()
+    if 'GEOMET' in tokens:
+        return PASSIVACAO_GEOMET
     if 'GE' in tokens:
         return 'AZUL'
     if 'BICRO' in tokens:
@@ -173,9 +197,10 @@ def sugerir_banhos(itens):
         chave = (passy, camada)
         if chave not in vistos:
             vistos[chave] = True
+            geomet = passy == PASSIVACAO_GEOMET
             ordem.append({
-                'fornecedor_galv': FORNECEDOR_GALV_PADRAO,
-                'cnpj_galv': CNPJ_GALV_PADRAO,
+                'fornecedor_galv': FORNECEDOR_GEOMET if geomet else FORNECEDOR_GALV_PADRAO,
+                'cnpj_galv': CNPJ_GEOMET if geomet else CNPJ_GALV_PADRAO,
                 'passivacao': passy,
                 'camada': camada,
             })
@@ -237,28 +262,17 @@ def parse_erp_df(df):
         prod_desc = str(row.get(COL_DESC,'') or '').strip()
         res = resolver_item(item_cod, alt_cod, prod_desc, produtos, cods_validos)
 
-        # ── FILTRO: só inclui item com spec (base ou família) ───────────────
-        if not res:
-            continue
-
-        prod_cod = res['codigo']
+        # Item sem especificação (porca, arruela...) entra com "-" (decisão 30/11/2026)
+        prod_cod  = item_cod or alt_cod          # mostra o código que está na NF
         qtd       = row.get(COL_QTD,'')
         unid      = str(row.get(COL_UNID,'PC') or 'PC').strip()
 
-        fm, fpp, carga = res['composicao'], res['fpp'], res['kgf']
-        if not prod_desc or prod_desc == 'nan':
-            prod_desc = res['desc_base']
-
-        # Complementa fpp/carga via bitola_specs se vazio
-        if fm:
-            try:
-                spec = bitola_specs.get(float(fm))
-                if spec:
-                    if not fpp or str(fpp) in ('','nan','0'):
-                        fpp = spec['fpp']
-                    if not carga or str(carga) in ('','nan','0'):
-                        carga = spec['kgf']
-            except: pass
+        if res:
+            fm, fpp, carga = completar_spec(res['composicao'], res['fpp'], res['kgf'], bitola_specs)
+            if not prod_desc or prod_desc == 'nan':
+                prod_desc = res['desc_base']
+        else:
+            fm, fpp, carga = '-', '-', '-'
 
         notas[nf]['itens'].append({
             'item':      len(notas[nf]['itens']) + 1,
@@ -269,7 +283,7 @@ def parse_erp_df(df):
             'fm':        fm,
             'fpp':       fpp,
             'carga':     carga,
-            'origem_spec': res['origem'],
+            'origem_spec': res['origem'] if res else 'sem_spec',
         })
 
     # Aplica a regra de negócio de passivação/camada (GE/BICRO/GF/NAT/INOX)
@@ -912,25 +926,17 @@ def montar_lote(df, clientes_filtro, data_inicio, ja_enviadas):
             alt_cod = '' if alt_cod == 'nan' else alt_cod
             desc = str(row.get('Descrição do Item', '') or '').strip()
             res = resolver_item(item_cod, alt_cod, desc, produtos, cods_validos)
-            if not res:
-                motivos.append(f'Item {item_cod} sem especificação: {desc}')
-                continue
-            if 'GEOMET' in desc.upper().split():
-                motivos.append(f'Item {item_cod} GEOMET (passivação sem regra no sistema): {desc}')
-            fm, fpp, carga = res['composicao'], res['fpp'], res['kgf']
-            try:
-                spec = bitola_specs.get(float(fm))
-                if spec:
-                    if str(fpp) in ('', 'nan', '0'): fpp = spec['fpp']
-                    if str(carga) in ('', 'nan', '0'): carga = spec['kgf']
-            except Exception:
-                pass
+            if res:
+                fm, fpp, carga = completar_spec(res['composicao'], res['fpp'], res['kgf'], bitola_specs)
+            else:
+                # sem especificação: entra com "-" (decisão 30/11/2026), não segura a nota
+                fm, fpp, carga = '-', '-', '-'
             unid = str(row.get('Unidade', 'PC') or 'PC').strip()
-            itens.append({'item': len(itens) + 1, 'codigo': res['codigo'],
+            itens.append({'item': len(itens) + 1, 'codigo': item_cod or alt_cod,
                           'qtd': row.get('Quantidade', ''),
                           'unid': unid if unid != 'nan' else 'PC',
                           'descricao': desc, 'fm': fm, 'fpp': fpp, 'carga': carga,
-                          'origem_spec': res['origem']})
+                          'origem_spec': res['origem'] if res else 'sem_spec'})
         if not cli.get('email'):
             motivos.append('Cliente sem e-mail cadastrado')
         if not cli.get('cnpj'):
@@ -957,6 +963,7 @@ def montar_lote(df, clientes_filtro, data_inicio, ja_enviadas):
         e['anexos'].append({'nf': nf, 'data_emissao': data_fmt,
                             'nome_arquivo': f'Certificado_Qualidade_NF_{nf}.pdf',
                             'itens_spec_por_familia': sum(1 for i in itens if i['origem_spec'] == 'familia'),
+                            'itens_sem_spec': [f"{i['codigo']} {i['descricao']}" for i in itens if i['origem_spec'] == 'sem_spec'],
                             'pdf_base64': base64.b64encode(pdf).decode()})
 
     lista_envios = list(envios.values())

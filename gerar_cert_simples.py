@@ -1,5 +1,6 @@
 import io, os
 from datetime import datetime
+from zoneinfo import ZoneInfo
 from reportlab.lib.pagesizes import A4
 from reportlab.lib import colors
 from reportlab.lib.units import mm
@@ -173,6 +174,9 @@ def gerar(dados):
             comp = get_comp_por_bitola(fm)
             if comp:
                 comps_usadas[comp['fornecedor']] = comp
+        if not comps_usadas and lista_itens:
+            # Nenhum item com Ø (ex.: nota só com porca/arruela): composição GERDAU padrão
+            comps_usadas['GERDAU'] = COMP_GERDAU
         ordem = ['GERDAU','SIMEC']
         for forn in ordem:
             if forn in comps_usadas:
@@ -264,6 +268,6 @@ def gerar(dados):
     story.append(tbl_a)
     story.append(Spacer(1,6*mm))
     story.append(HRFlowable(width='100%',thickness=1,color=C_BOR)); story.append(Spacer(1,2*mm))
-    story.append(Paragraph(f'Documento gerado em {datetime.now().strftime("%d/%m/%Y às %H:%M")}  |  MUBEC IND. E COM. LTDA. — qualidade@mubec.com.br — (11) 2271-2900',ps(fontSize=7.5,textColor=C_MED,alignment=TA_CENTER,fontName='Helvetica-Oblique')))
+    story.append(Paragraph(f'Documento gerado em {datetime.now(ZoneInfo("America/Sao_Paulo")).strftime("%d/%m/%Y às %H:%M")}  |  MUBEC IND. E COM. LTDA. — qualidade@mubec.com.br — (11) 2271-2900',ps(fontSize=7.5,textColor=C_MED,alignment=TA_CENTER,fontName='Helvetica-Oblique')))
     doc.build(story); buf.seek(0)
     return buf.read()
