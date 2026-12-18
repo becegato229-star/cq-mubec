@@ -73,6 +73,27 @@ def get_familias(produtos):
     return _familias_cache['fam']
 
 
+_DIM = re.compile(r'\b\d+\s\d+/\d+\b|\b\d+/\d+\b|\bM\d+\b|\b\d+(?:[.,]\d+)?\b')
+
+
+def _norm(s):
+    return ' '.join(str(s or '').upper().split())
+
+
+def _tipo(desc):
+    """Tipo do produto = 1ª palavra da descrição, ignorando 'KIT'
+    (KIT ABRACADEIRA COMPLETO U ... é a mesma abraçadeira U)."""
+    palavras = [w for w in _norm(desc).split() if w != 'KIT']
+    return palavras[0] if palavras else ''
+
+
+def mesmo_produto(desc_erp, desc_base):
+    """Para itens que não são suporte/barra: a base só vale se descrever o mesmo
+    tipo de produto (arruela = arruela) com as mesmas medidas (1/2, 2 X 3/8...)."""
+    return (_tipo(desc_erp) == _tipo(desc_base)
+            and _DIM.findall(_norm(desc_erp)) == _DIM.findall(_norm(desc_base)))
+
+
 def resolver_item(item, alternativo, descricao, produtos, cods_validos):
     """Devolve dict {codigo, composicao, fpp, kgf, desc_base, origem} ou None.
     origem: 'alternativo' | 'item' | 'familia'."""
@@ -81,14 +102,17 @@ def resolver_item(item, alternativo, descricao, produtos, cods_validos):
         if cod and cod in cods_validos:
             p = produtos.get(cod, {})
             # Proteção contra falso-positivo: o código bate, mas a base descreve
-            # outra bitola/rosca (ex.: alternativo apontando para outro produto).
-            desc_base = ' '.join(str(p.get('desc', '')).upper().split())
+            # outro produto (ex.: alternativo ou código da base apontando para outro item).
+            desc_base = _norm(p.get('desc', ''))
             k_base = chave_familia(desc_base)
             if k_erp:
                 eh_haste_base = bool(re.match(r'^(SUPORTE|BARRA)\b', desc_base))
                 # base de outro tipo de produto (olhal, kit, porca...) ou haste diferente
                 if not eh_haste_base or (k_base and k_base != k_erp):
                     continue
+            elif not mesmo_produto(descricao, desc_base):
+                # arruela, parafuso, porca, abraçadeira... apontando para outro produto
+                continue
             return {'codigo': cod, 'composicao': p.get('composicao', ''),
                     'fpp': p.get('fpp', ''), 'kgf': p.get('kgf', ''),
                     'desc_base': p.get('desc', ''), 'origem': origem}
